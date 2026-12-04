@@ -1,0 +1,8 @@
+Django==5.2.20
+djangorestframework==3.18.3
+django-cors-headers==4.9.0
+python-dotenv>=1.0,<2.0
+mysql-connector-python>=9.2,<10
+Pillow>=11,<14
+requests>=2.31,<3
+XlsxWriter>=3.3,<4
