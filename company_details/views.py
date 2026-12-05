@@ -4,6 +4,7 @@ from django.db.models import Q, Sum
 from rest_framework import permissions, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -27,9 +28,21 @@ class CompanyModelPermissions(permissions.DjangoModelPermissions):
     }
 
 
+class CompanyDetailsPagination(PageNumberPagination):
+    page_size = 40
+    page_size_query_param = "page_size"
+    max_page_size = 500
+
+    def paginate_queryset(self, queryset, request, view=None):
+        if request.query_params.get("all") == "1":
+            return None
+        return super().paginate_queryset(queryset, request, view)
+
+
 class CompanyDetailsViewSet(viewsets.ModelViewSet):
     queryset = CompanyDetails.objects.all()
     serializer_class = CompanyDetailsSerializer
+    pagination_class = CompanyDetailsPagination
     permission_classes = [permissions.IsAuthenticated, permissions.IsAdminUser, CompanyModelPermissions]
 
     def get_serializer(self, *args, **kwargs):
@@ -73,7 +86,7 @@ class CompanyDetailsViewSet(viewsets.ModelViewSet):
             value = self.request.query_params.get(parameter)
             if value not in (None, "", "all"):
                 queryset = queryset.filter(**{field: value})
-        return queryset
+        return queryset.order_by("-client_id")
 
     def perform_destroy(self, instance):
         raise PermissionDenied("Company deletion is disabled in the existing CRM.")

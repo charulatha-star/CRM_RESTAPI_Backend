@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from calendar import monthrange
 import csv
 import io
 
@@ -10,6 +11,7 @@ from django.utils.text import slugify
 from io import BytesIO
 import xlsxwriter
 from rest_framework import permissions, status, viewsets
+from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
@@ -97,13 +99,96 @@ class CampaignViewSet(CRMReadWriteViewSet):
     filter_fields = (("status", "status"), ("company", "company_id"))
 
     def perform_create(self, serializer):
-        campaign = serializer.save()
+        with transaction.atomic():
+            campaign = serializer.save()
         campaign.get_campaign_id()
+
+    def perform_update(self, serializer):
+        with transaction.atomic():
+            serializer.save()
+
+    @action(detail=True, methods=['get'], url_path='download-file')
+    def download_file(self, request, pk=None):
+        campaign = self.get_object()
+        output = BytesIO()
+        workbook = xlsxwriter.Workbook(output, {'in_memory': True})
+        label_format = workbook.add_format({'border': 2, 'align': 'center', 'valign': 'vcenter', 'font_size': 10, 'bold': True, 'border_color': '#CCCCCC'})
+        value_format = workbook.add_format({'border': 2, 'align': 'center', 'valign': 'vcenter', 'font_size': 10, 'border_color': '#CCCCCC'})
+        used_names = set()
+
+        def month_periods(start, end):
+            current = start
+            while current <= end:
+                month_end = current.replace(day=monthrange(current.year, current.month)[1])
+                period_end = min(month_end, end)
+                yield current, period_end
+                if period_end == end:
+                    break
+                current = month_end.replace(day=1)
+                if current.month == 12:
+                    current = current.replace(year=current.year + 1, month=1)
+                else:
+                    current = current.replace(month=current.month + 1)
+
+        def write_block(sheet, col, item, period_start, period_end):
+            total_days = (item.end_date - item.start_date).days + 1
+            period_days = (period_end - period_start).days + 1
+            target = round(item.volume * period_days / total_days) if total_days else 0
+            advertiser_id = campaign.company.client_id or ''
+            fields = [
+                ('Date of ID Setup', date.today().strftime('%d-%B-%Y')),
+                ('Advertiser ID', advertiser_id), ('Campaign ID', campaign.campaign_id or ''),
+                ('IO ID', item.io.io_id()), ('IO Name', item.io.name),
+                (None, None), ('Start Date', period_start.strftime('%d-%B-%Y')),
+                ('End Date', period_end.strftime('%d-%B-%Y')), ('Target CPM', ''), ('Target CTR', ''),
+                (f'{period_start.strftime("%B")} Monthly Target', target), ('Line Item ID', item.item_id),
+                ('Line Item Name', item.description), ('Ethnicity', item.ethinicity.title if item.ethinicity_id else ''),
+                ('Ad Format', item.ad_type.title if item.ad_type_id else ''), ('Geography', item.io.geo or ''),
+                ('Market', ''), ('Viewability', ''), ('Creative', ''), ('VCR', ''), ('KPI', ''), ('Sitelist', ''),
+            ]
+            for row, pair in enumerate(fields, start=2):
+                if pair[0] is None:
+                    continue
+                sheet.write(row, col, pair[0], label_format)
+                sheet.write(row, col + 1, pair[1], value_format)
+            return col + 3
+
+        items = IODetails.objects.filter(io__sub_campaign__campaign=campaign).select_related(
+            'io', 'ethinicity', 'ad_type', 'io__sub_campaign__campaign__company'
+        ).order_by('id')
+        for item in items:
+            raw_name = (item.item_id or f'LineItem{item.pk}')[:31]
+            sheet_name = raw_name
+            suffix = 1
+            while sheet_name.lower() in used_names:
+                tail = f'_{suffix}'
+                sheet_name = f'{raw_name[:31-len(tail)]}{tail}'
+                suffix += 1
+            used_names.add(sheet_name.lower())
+            sheet = workbook.add_worksheet(sheet_name)
+            for index in range(6):
+                sheet.set_column(index * 3, index * 3, 22)
+                sheet.set_column(index * 3 + 1, index * 3 + 1, 45)
+                sheet.set_column(index * 3 + 2, index * 3 + 2, 3)
+            col = 0
+            for period_start, period_end in month_periods(item.start_date, item.end_date):
+                col = write_block(sheet, col, item, period_start, period_end)
+
+        if not used_names:
+            workbook.add_worksheet('No line items')
+
+        workbook.close()
+        output.seek(0)
+        response = HttpResponse(output.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        response['Content-Disposition'] = f'attachment; filename="{slugify(campaign.name[:30]) or "campaign"}.xlsx"'
+        return response
 
 
 class SubCampaignViewSet(CRMReadWriteViewSet):
     company_filter_field = "campaign__company_id"
-    queryset = SubCampaign.objects.select_related("campaign", "campaign__company").all()
+    queryset = SubCampaign.objects.select_related("campaign", "campaign__company").prefetch_related(
+        "insertion_order__io_details__ad_metrics", "insertion_order__io_details__reports"
+    ).all()
     serializer_class = SubCampaignSerializer
     search_fields = ("name", "booking_id", "campaign__name", "campaign__campaign_id", "campaign__work_order_no")
     filter_fields = (("status", "status"), ("campaign", "campaign_id"))
@@ -149,11 +234,11 @@ class InsertionOrderOptionsView(APIView):
 
     def get(self, request):
         return Response({
-            "companies": [{"id": row.pk, "label": f"{row.client_id} ? {row.name}"} for row in CompanyDetails.objects.filter(is_active=True).order_by("client_id")],
+            "companies": [{"id": row.pk, "label": f"{row.client_id} - {row.name}"} for row in CompanyDetails.objects.filter(is_active=True).order_by("client_id")],
             "campaigns": [{"id": row.pk, "label": f"{row.campaign_id or '-'} — {row.name}", "company_id": row.company_id} for row in Campaigns.objects.order_by("-id")],
-            "sub_campaigns": [{"id": row.pk, "label": f"{row.booking_id} ? {row.name}", "campaign": row.campaign_id} for row in SubCampaign.objects.order_by("-id")],
-            "orders": [{"id": row.pk, "label": f"{row.order_id} ? {row.name}"} for row in InsertionOrders.objects.order_by("-id")],
-            "contacts": [{"id": row.pk, "label": f"{row.company.client_id} ? {row.name}"} for row in CompanyContacts.objects.filter(is_active=True).select_related("company").order_by("company__client_id", "name")],
+            "sub_campaigns": [{"id": row.pk, "label": f"{row.booking_id} - {row.name}", "campaign": row.campaign_id} for row in SubCampaign.objects.order_by("-id")],
+            "orders": [{"id": row.pk, "label": f"{row.order_id} - {row.name}"} for row in InsertionOrders.objects.order_by("-id")],
+            "contacts": [{"id": row.pk, "label": f"{row.company.client_id} - {row.name}", "company_id": row.company_id} for row in CompanyContacts.objects.filter(is_active=True).select_related("company").order_by("company__client_id", "name")],
             "payment_terms": [{"id": row.pk, "label": row.title} for row in PaymentTerms.objects.order_by("title")],
             "categories": [{"id": row.pk, "label": row.title} for row in MediaTypeSubCategory.objects.order_by("title")],
             "ethnicities": [{"id": row.pk, "label": row.title} for row in Ethnicity.objects.order_by("title")],

@@ -7,6 +7,7 @@ from django.db.models import Sum
 from django.utils import timezone
 from rest_framework import serializers
 
+from categories.models import Roles
 from .models import CompanyAddress, CompanyContacts, CompanyDetails, CompanyWalletHistory
 
 User = get_user_model()
@@ -14,24 +15,13 @@ User = get_user_model()
 
 class CompanyContactSerializer(serializers.ModelSerializer):
     id = serializers.IntegerField(required=False)
+    destination_id = serializers.PrimaryKeyRelatedField(source="destination", queryset=Roles.objects.all())
     digital_signature = serializers.ImageField(required=False, allow_null=True)
     remove_signature = serializers.BooleanField(write_only=True, required=False, default=False)
 
     class Meta:
         model = CompanyContacts
-        exclude = ("company", "user")
-        extra_kwargs = {"name": {"validators": []}}
-
-    def validate(self, attrs):
-        name = attrs.get("name")
-        contact_id = attrs.get("id")
-        if name:
-            duplicates = CompanyContacts.objects.filter(name=name)
-            if contact_id:
-                duplicates = duplicates.exclude(pk=contact_id)
-            if duplicates.exists():
-                raise serializers.ValidationError({"name": "A contact with this name already exists."})
-        return attrs
+        exclude = ("company", "user", "destination")
 
 
 class CompanyAddressSerializer(serializers.ModelSerializer):
