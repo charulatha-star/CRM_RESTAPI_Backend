@@ -154,10 +154,10 @@ class CompanyDetails(models.Model):
 class CompanyContacts(models.Model):
     user = models.OneToOneField(User, on_delete=models.CASCADE, blank=True, null=True, related_name="company_contact_user")  # Django login account for company contact person (if needed in future)
     company = models.ForeignKey(CompanyDetails, on_delete=models.CASCADE)  # which company they belong to
-    name = models.CharField(max_length=120, unique=True)
+    name = models.CharField(max_length=120)
     phone_number = models.CharField(max_length=15, blank=True, null=True)
     email = models.EmailField()
-    destination_id = models.CharField(max_length=120, verbose_name="Designation")   # their job role/designation
+    destination = models.ForeignKey(Roles, on_delete=models.CASCADE, verbose_name="Designation")
     digital_signature = models.ImageField(upload_to="company-user-signature", blank=True, null=True)   # their signature image
     address_line_1 = models.CharField(max_length=120)
     address_line_2 = models.CharField(max_length=120, blank=True, null=True)
