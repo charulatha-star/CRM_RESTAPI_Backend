@@ -1,6 +1,6 @@
 from datetime import date
 from rest_framework import serializers
-from .models import Campaigns, SubCampaign, InsertionOrders, IODetails
+from .models import Campaigns, SubCampaign, InsertionOrders, IODetails, EmailCCContent
 
 class CampaignSubCampaignInputSerializer(serializers.ModelSerializer):
     id = serializers.IntegerField(required=False)
@@ -190,26 +190,87 @@ class SubCampaignSerializer(serializers.ModelSerializer):
                     })
         return results
 
+class EmailCCContentSerializer(serializers.ModelSerializer):
+    id = serializers.IntegerField(required=False)
+    class Meta:
+        model = EmailCCContent
+        fields = ('id', 'cc_email')
+
+
 class InsertionOrderSerializer(serializers.ModelSerializer):
     campaign_id = serializers.CharField(source='sub_campaign.campaign.campaign_id', read_only=True)
     campaign_name = serializers.CharField(source='sub_campaign.campaign.name', read_only=True)
     company_name = serializers.CharField(source='sub_campaign.campaign.company.name', read_only=True)
     sub_campaign_name = serializers.CharField(source='sub_campaign.name', read_only=True)
     contact_person_name = serializers.CharField(source='contact_person.name', read_only=True)
+    created_by_name = serializers.CharField(source='order_taken_by.email', read_only=True)
     total_impressions = serializers.SerializerMethodField()
     total_impression = serializers.SerializerMethodField()
     remaining_volume = serializers.SerializerMethodField()
     total_clicks = serializers.SerializerMethodField()
     total_cost = serializers.SerializerMethodField()
+    line_items = SubCampaignLineItemInputSerializer(source='io_details', many=True, required=False, write_only=True)
+    cc_emails = EmailCCContentSerializer(source='emailcccontent_set', many=True, required=False, write_only=True)
     class Meta:
         model = InsertionOrders
-        fields = ('id','campaign_id','campaign_name','company_name','sub_campaign','sub_campaign_name','order_id','report_id','name','work_order_no','contact_person','contact_person_name','start_date','end_date','to_email','geo','payment_type','payment_term','order_taken_by','io_file','signed_io','status','created_on','total_impressions','total_impression','remaining_volume','total_clicks','total_cost')
+        fields = ('id','campaign_id','campaign_name','company_name','sub_campaign','sub_campaign_name','order_id','report_id','name','work_order_no','contact_person','contact_person_name','start_date','end_date','to_email','geo','payment_type','payment_term','order_taken_by','created_by_name','io_file','signed_io','status','created_on','total_impressions','total_impression','remaining_volume','total_clicks','total_cost','line_items','cc_emails')
         read_only_fields = ('order_id','order_taken_by','created_on','io_file','total_impressions','total_impression','remaining_volume','total_clicks','total_cost')
     def get_total_impressions(self,o): return o.total_impressions() or 0
     def get_total_impression(self,o): return o.total_impression()
     def get_remaining_volume(self,o): return o.remaining_volumes()
     def get_total_clicks(self,o): return o.total_clicks()
     def get_total_cost(self,o): return o.total_cost()
+    @staticmethod
+    def _net_cost(item_data):
+        metric = item_data.get('ad_metrics')
+        volume = item_data.get('volume', 0)
+        unit_cost = item_data.get('unit_cost', 0)
+        return round((volume / 1000) * unit_cost, 2) if metric and metric.title.strip().upper() == 'CPM' else round(volume * unit_cost, 2)
+    def create(self, validated_data):
+        from django.db import transaction
+        line_items = validated_data.pop('io_details', [])
+        cc_emails = validated_data.pop('emailcccontent_set', [])
+        with transaction.atomic():
+            order = InsertionOrders.objects.create(**validated_data)
+            for item_data in line_items:
+                item_data.pop('id', None)
+                IODetails.objects.create(io=order, net_cost=self._net_cost(item_data), **item_data)
+            for email_data in cc_emails:
+                EmailCCContent.objects.create(io=order, **email_data)
+        return order
+    def update(self, instance, validated_data):
+        from django.db import transaction
+        line_items = validated_data.pop('io_details', None)
+        cc_emails = validated_data.pop('emailcccontent_set', None)
+        with transaction.atomic():
+            for key, value in validated_data.items(): setattr(instance, key, value)
+            instance.save()
+            if line_items is not None:
+                for item_data in line_items:
+                    item_id = item_data.pop('id', None)
+                    if item_id:
+                        item = instance.io_details.filter(pk=item_id).first()
+                        if not item:
+                            raise serializers.ValidationError({'line_items': 'A booking detail does not belong to this insertion order.'})
+                        for key, value in item_data.items(): setattr(item, key, value)
+                        item.net_cost = self._net_cost(item_data)
+                        item.save()
+                    else:
+                        item_data.pop('id', None)
+                        IODetails.objects.create(io=instance, net_cost=self._net_cost(item_data), **item_data)
+            if cc_emails is not None:
+                instance.emailcccontent_set.all().delete()
+                for email_data in cc_emails:
+                    email_data.pop('id', None)
+                    EmailCCContent.objects.create(io=instance, **email_data)
+        return instance
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        view = self.context.get('view')
+        if getattr(view, 'action', None) == 'retrieve':
+            data['line_items'] = LineItemSerializer(instance.io_details.all(), many=True, context=self.context).data
+            data['cc_emails'] = EmailCCContentSerializer(instance.emailcccontent_set.all(), many=True, context=self.context).data
+        return data
 
 class LineItemSerializer(serializers.ModelSerializer):
     io_id = serializers.CharField(source='io.order_id', read_only=True)
