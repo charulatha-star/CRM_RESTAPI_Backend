@@ -20,6 +20,7 @@ INSTALLED_APPS = [
     "django.contrib.sessions",    # session management
     "django.contrib.messages",    # flash message 
     "django.contrib.staticfiles",
+    "django.contrib.humanize",
     "rest_framework",
     "corsheaders",
     # CRM domain apps (models will be added after the existing schema is mapped).
