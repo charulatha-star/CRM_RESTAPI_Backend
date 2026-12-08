@@ -77,7 +77,8 @@ def _pacing_rows(kind, params, today):
         difference = target - report.impression
         if kind == "under" and difference <= 0: continue
         if kind == "over" and difference >= 0: continue
-        result.append({**_line_common(item), "report_date": latest_date, "daily_target": target,
+        result.append({**_line_common(item), "delivered_volume": item.total_impression(), "clicks": item.total_clicks(),
+                       "report_date": latest_date, "daily_target": target,
                        "latest_daily_impressions": report.impression, "difference": abs(difference),
                        "variance_percent": round(abs(difference) * 100 / target)})
     return result
@@ -88,7 +89,8 @@ def _missing_rows(today):
     items = IODetails.objects.select_related("io__sub_campaign__campaign__company", "io__sub_campaign", "io", "ad_metrics").filter(
         start_date__lte=yesterday, end_date__gte=yesterday
     ).exclude(reports__report_on=yesterday).exclude(status__in=["Stopped", "Paused"]).order_by("-end_date")
-    for item in items: result.append({**_line_common(item), "missing_report_date": yesterday})
+    for item in items: result.append({**_line_common(item), "delivered_volume": item.total_impression(),
+                                      "clicks": item.total_clicks(), "missing_report_date": yesterday})
     return result
 
 def _invoice_status_rows(kind, today, params):
@@ -108,7 +110,7 @@ def _invoice_status_rows(kind, today, params):
     items = items.filter(delivered__lt=F("volume") - 1000) if kind == "under-delivered" else items.filter(delivered__gt=F("volume") + 1000)
     for item in items.order_by("end_date", "pk"):
         result.append({**_line_common(item), "delivered_volume": item.delivered, "variance_volume": item.delivered - item.volume,
-                       "delivery_amount": _amount(item, item.delivered)})
+                       "clicks": item.total_clicks(), "delivery_amount": _amount(item, item.delivered)})
     return result
 
 def _summary_rows(params, reconciliation=False, today=None):
@@ -273,9 +275,9 @@ def build_report(kind, params):
 def report_columns(kind, rows):
     if not rows:
         fields = {
-            "under-pacing": ["company", "campaign_id", "campaign", "sub_campaign_id", "sub_campaign", "io_id", "line_item_id", "line_item", "start_date", "end_date", "status", "metric", "booked_volume", "report_date", "daily_target", "latest_daily_impressions", "difference", "variance_percent"],
-            "over-pacing": ["company", "campaign_id", "campaign", "sub_campaign_id", "sub_campaign", "io_id", "line_item_id", "line_item", "start_date", "end_date", "status", "metric", "booked_volume", "report_date", "daily_target", "latest_daily_impressions", "difference", "variance_percent"],
-            "missing-reports": ["company", "campaign_id", "campaign", "sub_campaign_id", "sub_campaign", "io_id", "line_item_id", "line_item", "start_date", "end_date", "status", "metric", "booked_volume", "missing_report_date"],
+            "under-pacing": ["company", "campaign_id", "campaign", "sub_campaign_id", "sub_campaign", "io_id", "line_item_id", "line_item", "start_date", "end_date", "status", "metric", "booked_volume", "delivered_volume", "clicks", "report_date", "daily_target", "latest_daily_impressions", "difference", "variance_percent"],
+            "over-pacing": ["company", "campaign_id", "campaign", "sub_campaign_id", "sub_campaign", "io_id", "line_item_id", "line_item", "start_date", "end_date", "status", "metric", "booked_volume", "delivered_volume", "clicks", "report_date", "daily_target", "latest_daily_impressions", "difference", "variance_percent"],
+            "missing-reports": ["company", "campaign_id", "campaign", "sub_campaign_id", "sub_campaign", "io_id", "line_item_id", "line_item", "start_date", "end_date", "status", "metric", "booked_volume", "delivered_volume", "clicks", "missing_report_date"],
             "not-generated": ["campaign_id", "campaign", "company", "client_id", "start_date", "end_date", "status", "booked_volume", "delivered_volume", "remaining_volume", "clicks"],
             "under-delivered": ["company", "campaign_id", "campaign", "sub_campaign_id", "sub_campaign", "io_id", "line_item_id", "line_item", "start_date", "end_date", "booked_volume", "delivered_volume", "variance_volume", "delivery_amount"],
             "over-delivered": ["company", "campaign_id", "campaign", "sub_campaign_id", "sub_campaign", "io_id", "line_item_id", "line_item", "start_date", "end_date", "booked_volume", "delivered_volume", "variance_volume", "delivery_amount"],
