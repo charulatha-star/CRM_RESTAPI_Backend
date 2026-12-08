@@ -2,6 +2,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from django.db import IntegrityError, transaction
 from django.db.models import Q, Sum
+from django.core.mail import EmailMultiAlternatives
 from django.http import HttpResponse
 from django.template.loader import render_to_string
 from django.conf import settings
@@ -15,7 +16,7 @@ from rest_framework.views import APIView
 import base64
 import os
 import subprocess
-from categories.models import ModeOfPayment, InvoiceCompanyAddress, InvoiceBankDetails, InvoiceAuthorizedPerson
+from categories.models import ModeOfPayment, InvoiceCompanyAddress, InvoiceBankDetails, InvoiceAuthorizedPerson, AedExchangeRate, AedExchangeRateMonth
 from company_details.models import CompanyDetails, CompanyContacts
 from insertion_order.models import Campaigns
 from .calculations import generate_invoices, invoice_amount_calculation
@@ -44,6 +45,7 @@ class InvoiceListView(APIView):
             queryset = queryset.filter(company__user=request.user, is_approved=True)
         else:
             require_staff(request)
+        total_count = queryset.count()
         bucket = request.query_params.get("bucket", "all")
         today = date.today()
         if bucket == "not-paid": queryset = queryset.filter(status="Not Paid", due_date__gte=today)
@@ -59,11 +61,29 @@ class InvoiceListView(APIView):
         before = parse_date(request.query_params.get("invoice_before", ""))
         if after: queryset = queryset.filter(invoice_on__gte=after)
         if before: queryset = queryset.filter(invoice_on__lte=before)
+        available_months = list(queryset.order_by("-invoice_on").dates("invoice_on", "month", order="DESC").values_list("invoice_on", flat=True)[:24])
+        available_years = list(queryset.order_by("-invoice_on").dates("invoice_on", "year", order="DESC").values_list("invoice_on", flat=True))
+        month_value = request.query_params.get("invoice_month", "")
+        month_date = parse_date(month_value + "-01") if len(month_value) == 7 else None
+        if month_date: queryset = queryset.filter(invoice_on__year=month_date.year, invoice_on__month=month_date.month)
+        year_value = request.query_params.get("invoice_year", "")
+        if year_value.isdigit() and len(year_value) == 4: queryset = queryset.filter(invoice_on__year=int(year_value))
+        summary = {
+            "billing": queryset.aggregate(value=Sum("billing_amount"))["value"] or 0,
+            "discount": queryset.aggregate(value=Sum("additional_discount"))["value"] or 0,
+        }
+        summary["paid"] = PaymentHistory.objects.filter(invoice__in=queryset.values("pk")).aggregate(value=Sum("amount"))["value"] or 0
+        summary["balance"] = round(float(summary["billing"]) - float(summary["paid"]), 2)
         queryset = queryset.order_by("-invoice_on", "-pk")
         paginator = self.pagination_class()
         page = paginator.paginate_queryset(queryset, request, view=self)
         serializer = InvoiceSerializer(page, many=True)
-        return paginator.get_paginated_response(serializer.data)
+        response = paginator.get_paginated_response(serializer.data)
+        response.data["total_count"] = total_count
+        response.data["summary"] = summary
+        response.data["months"] = [month.strftime("%Y-%m") for month in available_months]
+        response.data["years"] = list(dict.fromkeys(year.year for year in available_years))
+        return response
 
     def post(self, request):
         require_staff(request)
@@ -269,6 +289,11 @@ class InvoicePdfView(APIView):
         else:
             require_staff(request)
 
+        # Keep the PDF data in sync with the legacy GenerateInvoiceView, which
+        # recalculates invoice totals before rendering invoice_template.html.
+        invoice_amount_calculation(invoice)
+        show_po = invoice.campaigns.filter(purchase_order_no__isnull=False).exclude(purchase_order_no="").exists()
+
         executable = os.getenv("WKHTMLTOPDF_PATH") or (r"C:\Program Files\wkhtmltopdf\bin\wkhtmltopdf.exe" if os.name == "nt" else "/usr/bin/wkhtmltopdf")
         if not os.path.isfile(executable):
             return Response({"detail": "PDF generator is not installed. Configure WKHTMLTOPDF_PATH."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -299,8 +324,19 @@ class InvoicePdfView(APIView):
                     else: seal_data = encoded
                 except (OSError, ValueError):
                     pass
-        html = render_to_string("invoices/invoice_pdf.html", {
-            "invoice": invoice, "lines": invoice.line_items.all(), "logo_data": logo_data,
+        aed_conversion = None
+        use_aed_template = request.query_params.get("aed") == "1"
+        if use_aed_template and getattr(invoice.company, "enable_aed_invoice", False):
+            code = invoice.company.billing_currency.iso_code_3
+            month = AedExchangeRateMonth.objects.filter(month=invoice.invoice_to.month, year=invoice.invoice_to.year).first()
+            rate = AedExchangeRate.objects.filter(month=month, currency__code=code, is_active=True).first() if month and code != "AED" else None
+            if rate:
+                aed_conversion = {"original_amount": invoice.total_pay_amount(), "original_currency": code,
+                                  "exchange_rate": float(rate.exchange_rate), "aed_amount": round(invoice.total_pay_amount() * float(rate.exchange_rate), 2)}
+        template_name = "invoices/invoice_pdf_aed.html" if use_aed_template else "invoices/invoice_pdf.html"
+        html = render_to_string(template_name, {
+            "pagesize": "A4", "invoice": invoice, "show_po": show_po, "aed_conversion": aed_conversion,
+            "lines": invoice.line_items.all(), "logo_data": logo_data,
             "signature_data": signature_data, "seal_data": seal_data,
             "currency": invoice.company.billing_currency.currency_symbols or invoice.company.billing_currency.iso_code_3,
         })
@@ -319,3 +355,50 @@ class InvoicePdfView(APIView):
             as_attachment=False, filename=f"{invoice.invoice_no}.pdf"
         )
         return response
+
+
+class InvoiceEmailView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, pk):
+        require_staff(request)
+        invoice = Invoices.objects.select_related("company").prefetch_related("campaigns").filter(pk=pk).first()
+        if not invoice: return Response({"detail": "Invoice was not found."}, status=status.HTTP_404_NOT_FOUND)
+        company = invoice.company
+        if not invoice.is_approved:
+            return Response({"detail": "Approve the invoice before sending it."}, status=status.HTTP_400_BAD_REQUEST)
+        to = [item.strip() for item in (company.default_email_send_to or "").split(",") if item.strip()]
+        cc = [item.strip() for item in (company.default_email_send_cc or "").split(",") if item.strip()]
+        return Response({"invoice_no": invoice.invoice_no, "company": company.name, "to": to, "cc": cc,
+                         "subject": f"Invoice {invoice.invoice_no} - {company.name}",
+                         "campaigns": list(invoice.campaigns.values_list("name", flat=True)),
+                         "show_campaign_name": company.show_campaign_name_in_email})
+
+    def post(self, request, pk):
+        require_staff(request)
+        invoice = Invoices.objects.select_related("company").prefetch_related("campaigns").filter(pk=pk).first()
+        if not invoice: return Response({"detail": "Invoice was not found."}, status=status.HTTP_404_NOT_FOUND)
+        if not invoice.is_approved: return Response({"detail": "Approve the invoice before sending it."}, status=status.HTTP_400_BAD_REQUEST)
+        company = invoice.company
+        to = [item.strip() for item in (request.data.get("to") or company.default_email_send_to or "").split(",") if item.strip()]
+        cc = [item.strip() for item in (request.data.get("cc") or company.default_email_send_cc or "").split(",") if item.strip()]
+        if not to: return Response({"detail": f"No recipient email is configured for {company.name}."}, status=status.HTTP_400_BAD_REQUEST)
+        show_campaigns = request.data.get("show_campaign_name", company.show_campaign_name_in_email)
+        campaign_text = "\n".join(invoice.campaigns.values_list("name", flat=True)) if show_campaigns else ""
+        currency_code = company.billing_currency.iso_code_3 if company.billing_currency_id else ""
+        plain = (f"Dear {company.name},\n\nPlease find invoice {invoice.invoice_no} attached.\n"
+                 f"Billing period: {invoice.invoice_from:%d %b %Y} to {invoice.invoice_to:%d %b %Y}\n"
+                 f"Amount due: {invoice.total_pay_amount():,.2f} {currency_code}\n"
+                 f"Due date: {invoice.due_date:%d %b %Y}\n" + (f"\nCampaigns:\n{campaign_text}\n" if campaign_text else ""))
+        html = "<br>".join(plain.splitlines())
+        message = EmailMultiAlternatives(request.data.get("subject") or f"Invoice {invoice.invoice_no} - {company.name}", plain,
+                                         settings.DEFAULT_FROM_EMAIL, to, cc=cc or None)
+        message.attach_alternative(html, "text/html")
+        message.body = plain
+        try:
+            from .pdf import render_invoice_pdf_bytes
+            message.attach(f"{invoice.invoice_no}.pdf", render_invoice_pdf_bytes(invoice), "application/pdf")
+            message.send(fail_silently=False)
+        except Exception as exc:
+            return Response({"detail": f"Invoice email could not be sent: {exc}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        return Response({"detail": f"Invoice email sent to {', '.join(to)}."})

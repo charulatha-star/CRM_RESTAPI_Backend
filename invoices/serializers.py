@@ -18,8 +18,10 @@ class InvoiceSerializer(serializers.ModelSerializer):
     company_name = serializers.CharField(source="company.name", read_only=True)
     client_id = serializers.CharField(source="company.client_id", read_only=True)
     contact_name = serializers.CharField(source="contact_person.name", read_only=True)
+    contact_identifier = serializers.CharField(source="contact_person.get_id_name", read_only=True)
     currency_code = serializers.CharField(source="company.billing_currency.iso_code_3", read_only=True, allow_null=True)
     currency_symbol = serializers.CharField(source="company.billing_currency.currency_symbols", read_only=True, allow_null=True)
+    enable_aed_invoice = serializers.BooleanField(source="company.enable_aed_invoice", read_only=True)
     campaign_names = serializers.SerializerMethodField()
     total_volume = serializers.SerializerMethodField()
     total_payable = serializers.SerializerMethodField()
@@ -27,7 +29,7 @@ class InvoiceSerializer(serializers.ModelSerializer):
     balance = serializers.SerializerMethodField()
     class Meta:
         model = Invoices
-        fields = ("id", "invoice_no", "company", "company_name", "client_id", "contact_person", "contact_name", "currency_code", "currency_symbol", "invoice_type", "invoice_month", "invoice_on", "invoice_from", "invoice_to", "due_date", "total_amount", "total_discount", "additional_discount", "additional_discount_per", "gst", "gst_amount", "vat_tax", "vat_tax_amount", "billing_amount", "total_payable", "total_paid", "balance", "status", "is_approved", "campaigns", "campaign_names", "total_volume", "created_on")
+        fields = ("id", "invoice_no", "company", "company_name", "client_id", "contact_person", "contact_name", "contact_identifier", "currency_code", "currency_symbol", "enable_aed_invoice", "invoice_type", "invoice_month", "invoice_on", "invoice_from", "invoice_to", "due_date", "total_amount", "total_discount", "additional_discount", "additional_discount_per", "gst", "gst_amount", "vat_tax", "vat_tax_amount", "billing_amount", "total_payable", "total_paid", "balance", "status", "is_approved", "campaigns", "campaign_names", "total_volume", "created_on")
         read_only_fields = fields
     def get_campaign_names(self, obj): return list(obj.campaigns.values_list("name", flat=True))
     def get_total_volume(self, obj): return obj.total_volume()
